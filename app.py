@@ -7,7 +7,7 @@ import edge_tts
 import httpx
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 app = FastAPI(title="ClipAuto API Server (TTS + Single-Session License)")
@@ -25,8 +25,8 @@ ALLOWED_VOICES = {
     "vi-VN-NamMinhNeural",
 }
 
-SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
-SUPABASE_SERVICE_KEY = os.getenv("SUPABASE_SERVICE_KEY", "")
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_SERVICE_KEY = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
 
 
 class TTSRequest(BaseModel):
@@ -50,11 +50,14 @@ def _sb_headers():
             status_code=503,
             detail="Server chưa cấu hình SUPABASE_URL / SUPABASE_SERVICE_KEY.",
         )
-    return {
+    headers = {
         "apikey": SUPABASE_SERVICE_KEY,
-        "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
         "Content-Type": "application/json",
     }
+    # Legacy JWT service_role keys start with eyJ; new sb_secret_ keys only use apikey header
+    if SUPABASE_SERVICE_KEY.startswith("eyJ"):
+        headers["Authorization"] = f"Bearer {SUPABASE_SERVICE_KEY}"
+    return headers
 
 
 @app.get("/")
@@ -64,6 +67,7 @@ async def health():
         "service": "ClipAuto API Server",
         "tts": True,
         "license_configured": bool(SUPABASE_URL and SUPABASE_SERVICE_KEY),
+        "key_mode": "jwt" if SUPABASE_SERVICE_KEY.startswith("eyJ") else "sb_secret",
     }
 
 
@@ -102,40 +106,51 @@ async def generate_tts(req: TTSRequest):
 async def activate_license(req: ActivateRequest):
     code = (req.code or "").strip().upper()
     if not code:
-        raise HTTPException(status_code=400, detail="Vui lòng nhập mã kích hoạt.")
+        return JSONResponse(status_code=400, content={"ok": False, "error": "Vui lòng nhập mã kích hoạt."})
 
-    headers = _sb_headers()
-    url = f"{SUPABASE_URL}/rest/v1/licenses"
-    async with httpx.AsyncClient(timeout=12.0) as client:
-        r = await client.get(
-            url,
-            headers=headers,
-            params={"code": f"eq.{code}", "select": "code,is_active"},
-        )
-        if r.status_code != 200:
-            raise HTTPException(status_code=502, detail="Lỗi truy vấn database.")
-        rows = r.json()
-        if not rows:
-            return {"ok": False, "error": "Mã bản quyền không tồn tại."}
-        if not rows[0].get("is_active", False):
-            return {"ok": False, "error": "Mã bản quyền đã bị khóa."}
+    try:
+        headers = _sb_headers()
+        url = f"{SUPABASE_URL}/rest/v1/licenses"
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            r = await client.get(
+                url,
+                headers=headers,
+                params={"code": f"eq.{code}", "select": "code,is_active"},
+            )
+            if r.status_code != 200:
+                return JSONResponse(
+                    status_code=502,
+                    content={"ok": False, "detail": f"Supabase lỗi {r.status_code}: {r.text[:160]}"},
+                )
+            rows = r.json()
+            if not rows:
+                return {"ok": False, "error": "Mã bản quyền không tồn tại."}
+            if not rows[0].get("is_active", False):
+                return {"ok": False, "error": "Mã bản quyền đã bị khóa."}
 
-        new_token = secrets.token_hex(24)
-        now_iso = datetime.now(timezone.utc).isoformat()
-        patch_r = await client.patch(
-            url,
-            headers={**headers, "Prefer": "return=minimal"},
-            params={"code": f"eq.{code}"},
-            json={
-                "current_session": new_token,
-                "activated_at": now_iso,
-                "last_seen_at": now_iso,
-            },
-        )
-        if patch_r.status_code not in (200, 204):
-            raise HTTPException(status_code=502, detail="Không thể cập nhật phiên.")
+            new_token = secrets.token_hex(24)
+            now_iso = datetime.now(timezone.utc).isoformat()
+            patch_r = await client.patch(
+                url,
+                headers={**headers, "Prefer": "return=minimal"},
+                params={"code": f"eq.{code}"},
+                json={
+                    "current_session": new_token,
+                    "activated_at": now_iso,
+                    "last_seen_at": now_iso,
+                },
+            )
+            if patch_r.status_code not in (200, 204):
+                return JSONResponse(
+                    status_code=502,
+                    content={"ok": False, "detail": f"Không lưu được phiên ({patch_r.status_code})."},
+                )
 
-    return {"ok": True, "code": code, "session_token": new_token}
+        return {"ok": True, "code": code, "session_token": new_token}
+    except HTTPException as exc:
+        return JSONResponse(status_code=exc.status_code, content={"ok": False, "detail": exc.detail})
+    except Exception as exc:
+        return JSONResponse(status_code=500, content={"ok": False, "detail": f"Lỗi server: {exc}"})
 
 
 @app.post("/license/verify")
@@ -145,31 +160,32 @@ async def verify_license(req: VerifyRequest):
     if not code or not token:
         return {"valid": False, "reason": "missing"}
 
-    headers = _sb_headers()
-    url = f"{SUPABASE_URL}/rest/v1/licenses"
-    async with httpx.AsyncClient(timeout=12.0) as client:
-        r = await client.get(
-            url,
-            headers=headers,
-            params={"code": f"eq.{code}", "select": "is_active,current_session"},
-        )
-        if r.status_code != 200:
-            raise HTTPException(status_code=502, detail="Lỗi truy vấn database.")
-        rows = r.json()
-        if not rows:
-            return {"valid": False, "reason": "not_found"}
-        row = rows[0]
-        if not row.get("is_active", False):
-            return {"valid": False, "reason": "disabled"}
-        if row.get("current_session") != token:
-            return {"valid": False, "reason": "kicked"}
+    try:
+        headers = _sb_headers()
+        url = f"{SUPABASE_URL}/rest/v1/licenses"
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            r = await client.get(
+                url,
+                headers=headers,
+                params={"code": f"eq.{code}", "select": "is_active,current_session"},
+            )
+            if r.status_code != 200:
+                return {"valid": True, "warning": f"sb_{r.status_code}"}
+            rows = r.json()
+            if not rows:
+                return {"valid": False, "reason": "not_found"}
+            row = rows[0]
+            if not row.get("is_active", False):
+                return {"valid": False, "reason": "disabled"}
+            if row.get("current_session") != token:
+                return {"valid": False, "reason": "kicked"}
 
-        # Refresh last_seen_at silently
-        await client.patch(
-            url,
-            headers={**headers, "Prefer": "return=minimal"},
-            params={"code": f"eq.{code}"},
-            json={"last_seen_at": datetime.now(timezone.utc).isoformat()},
-        )
-
-    return {"valid": True}
+            await client.patch(
+                url,
+                headers={**headers, "Prefer": "return=minimal"},
+                params={"code": f"eq.{code}"},
+                json={"last_seen_at": datetime.now(timezone.utc).isoformat()},
+            )
+        return {"valid": True}
+    except Exception:
+        return {"valid": True, "warning": "network"}
