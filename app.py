@@ -1,3 +1,4 @@
+import base64
 import io
 import os
 import secrets
@@ -29,11 +30,17 @@ SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
 SUPABASE_SERVICE_KEY = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 
+# Cloudflare Workers AI (Free tier: 10,000 Neurons/day, no credit card needed)
+CF_ACCOUNT_ID = os.getenv("CF_ACCOUNT_ID", "").strip()
+CF_API_TOKEN = os.getenv("CF_API_TOKEN", "").strip()
+CF_TEXT_MODEL = "@cf/meta/llama-3.1-8b-instruct"
+CF_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell"
+
 # Quota config (point-based, Gemini-style rolling windows)
 WINDOW_5H_HOURS = 5
 WINDOW_WEEK_DAYS = 7
 DEFAULT_LIMIT_5H = 15       # 15 points / 5h (1 script = 1pt, 1 image = 3pt)
-DEFAULT_LIMIT_WEEK = 100    # 100 points / 7 days (makes % super clean)
+DEFAULT_LIMIT_WEEK = 100    # 100 points / 7 days
 COST_SCRIPT = 1
 COST_IMAGE = 3
 
@@ -76,10 +83,13 @@ def _sb_headers():
         "apikey": SUPABASE_SERVICE_KEY,
         "Content-Type": "application/json",
     }
-    # Legacy JWT service_role keys start with eyJ; new sb_secret_ keys only use apikey header
     if SUPABASE_SERVICE_KEY.startswith("eyJ"):
         headers["Authorization"] = f"Bearer {SUPABASE_SERVICE_KEY}"
     return headers
+
+
+def _cf_configured():
+    return bool(CF_ACCOUNT_ID and CF_API_TOKEN)
 
 
 def _parse_iso(ts):
@@ -129,7 +139,7 @@ def _compute_usage_state(row):
         "limit_week": limit_week,
         "pct_week": pct_week,
         "reset_week_at": reset_week.isoformat(),
-        "ai_ready": bool(GEMINI_API_KEY),
+        "ai_ready": bool(_cf_configured() or GEMINI_API_KEY),
     }
     return usage, needs_update
 
@@ -170,7 +180,8 @@ async def health():
         "service": "ClipAuto API Server",
         "tts": True,
         "license_configured": bool(SUPABASE_URL and SUPABASE_SERVICE_KEY),
-        "ai_configured": bool(GEMINI_API_KEY),
+        "cloudflare_ai": _cf_configured(),
+        "gemini_configured": bool(GEMINI_API_KEY),
         "key_mode": "jwt" if SUPABASE_SERVICE_KEY.startswith("eyJ") else "sb_secret",
     }
 
@@ -301,16 +312,22 @@ async def ai_script(req: AIScriptRequest):
     topic = (req.topic or "").strip()
     if not topic:
         return JSONResponse(status_code=400, content={"ok": False, "error": "Chủ đề đang trống."})
-    if not GEMINI_API_KEY:
+    if not _cf_configured() and not GEMINI_API_KEY:
         return JSONResponse(
             status_code=503,
-            content={"ok": False, "error": "Server chưa cấu hình GEMINI_API_KEY trên Render."},
+            content={"ok": False, "error": "Server chưa cấu hình CF_ACCOUNT_ID / CF_API_TOKEN trên Render."},
         )
+
+    prompt = (
+        f'Viết kịch bản video ngắn 9:16 tiếng Việt hấp dẫn về chủ đề: "{topic}". '
+        "Gồm đúng 4 đến 5 câu ngắn súc tích, mỗi câu trên 1 dòng riêng, "
+        "không đánh số, không tiêu đề thừa, không markdown, chỉ xuất các câu kịch bản."
+    )
 
     try:
         headers = _sb_headers()
         url = f"{SUPABASE_URL}/rest/v1/licenses"
-        async with httpx.AsyncClient(timeout=35.0) as client:
+        async with httpx.AsyncClient(timeout=40.0) as client:
             row, err = await _fetch_valid_session(client, code, token)
             if err:
                 return JSONResponse(
@@ -322,45 +339,52 @@ async def ai_script(req: AIScriptRequest):
             if usage["used_5h"] + COST_SCRIPT > usage["limit_5h"]:
                 return JSONResponse(
                     status_code=429,
-                    content={
-                        "ok": False,
-                        "error": "Bạn đã đạt 100% mức sử dụng hiện tại (5 giờ). Vui lòng đợi đặt lại.",
-                        "usage": usage,
-                    },
+                    content={"ok": False, "error": "Bạn đã đạt 100% mức sử dụng hiện tại (5 giờ). Vui lòng đợi đặt lại.", "usage": usage},
                 )
             if usage["used_week"] + COST_SCRIPT > usage["limit_week"]:
                 return JSONResponse(
                     status_code=429,
-                    content={
-                        "ok": False,
-                        "error": "Bạn đã đạt 100% hạn mức hằng tuần. Vui lòng đợi đặt lại hoặc nâng cấp thêm.",
-                        "usage": usage,
-                    },
+                    content={"ok": False, "error": "Bạn đã đạt 100% hạn mức hằng tuần. Vui lòng đợi đặt lại hoặc nâng cấp thêm.", "usage": usage},
                 )
 
-            ai_res = await client.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={GEMINI_API_KEY}",
-                headers={"Content-Type": "application/json"},
-                json={
-                    "contents": [{
-                        "parts": [{
-                            "text": f'Viết kịch bản video ngắn 9:16 tiếng Việt hấp dẫn về chủ đề: "{topic}". Gồm đúng 4 đến 5 câu ngắn súc tích, mỗi câu trên 1 dòng riêng, không đánh số, không tiêu đề thừa, không markdown.'
-                        }]
-                    }]
-                },
-            )
-            ai_data = ai_res.json()
-            if ai_res.status_code != 200:
-                msg = ai_data.get("error", {}).get("message", "Lỗi gọi AI viết kịch bản.")
-                return JSONResponse(status_code=502, content={"ok": False, "error": msg})
+            script_text = ""
+            # Primary: Cloudflare Workers AI (Free tier, 10k Neurons/day, no card)
+            if _cf_configured():
+                cf_url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/{CF_TEXT_MODEL}"
+                cf_res = await client.post(
+                    cf_url,
+                    headers={"Authorization": f"Bearer {CF_API_TOKEN}", "Content-Type": "application/json"},
+                    json={
+                        "messages": [
+                            {"role": "system", "content": "Bạn là biên kịch video ngắn tiếng Việt chuyên nghiệp."},
+                            {"role": "user", "content": prompt},
+                        ]
+                    },
+                )
+                cf_data = cf_res.json()
+                if cf_res.status_code != 200 or not cf_data.get("success", False):
+                    err_msg = str(cf_data.get("errors") or cf_data)[:200]
+                    return JSONResponse(status_code=502, content={"ok": False, "error": f"Lỗi Cloudflare AI: {err_msg}"})
+                script_text = (cf_data.get("result", {}).get("response") or "").strip()
+            else:
+                # Fallback: Gemini API (if billing enabled)
+                ai_res = await client.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={GEMINI_API_KEY}",
+                    headers={"Content-Type": "application/json"},
+                    json={"contents": [{"parts": [{"text": prompt}]}]},
+                )
+                ai_data = ai_res.json()
+                if ai_res.status_code != 200:
+                    msg = ai_data.get("error", {}).get("message", "Lỗi gọi AI viết kịch bản.")
+                    return JSONResponse(status_code=502, content={"ok": False, "error": msg})
+                script_text = (
+                    ai_data.get("candidates", [{}])[0]
+                    .get("content", {})
+                    .get("parts", [{}])[0]
+                    .get("text", "")
+                    .strip()
+                )
 
-            script_text = (
-                ai_data.get("candidates", [{}])[0]
-                .get("content", {})
-                .get("parts", [{}])[0]
-                .get("text", "")
-                .strip()
-            )
             if not script_text:
                 return JSONResponse(status_code=502, content={"ok": False, "error": "AI không trả về kịch bản."})
 
@@ -397,10 +421,10 @@ async def ai_image(req: AIImageRequest):
     ratio = "16:9" if req.ratio == "16:9" else "9:16"
     if not prompt:
         return JSONResponse(status_code=400, content={"ok": False, "error": "Mô tả ảnh đang trống."})
-    if not GEMINI_API_KEY:
+    if not _cf_configured() and not GEMINI_API_KEY:
         return JSONResponse(
             status_code=503,
-            content={"ok": False, "error": "Server chưa cấu hình GEMINI_API_KEY trên Render."},
+            content={"ok": False, "error": "Server chưa cấu hình CF_ACCOUNT_ID / CF_API_TOKEN trên Render."},
         )
 
     try:
@@ -418,40 +442,37 @@ async def ai_image(req: AIImageRequest):
             if usage["used_5h"] + COST_IMAGE > usage["limit_5h"]:
                 return JSONResponse(
                     status_code=429,
-                    content={
-                        "ok": False,
-                        "error": "Không đủ mức sử dụng hiện tại (5 giờ) cho tạo ảnh AI. Vui lòng đợi đặt lại.",
-                        "usage": usage,
-                    },
+                    content={"ok": False, "error": "Không đủ mức sử dụng hiện tại (5 giờ) cho tạo ảnh AI. Vui lòng đợi đặt lại.", "usage": usage},
                 )
             if usage["used_week"] + COST_IMAGE > usage["limit_week"]:
                 return JSONResponse(
                     status_code=429,
-                    content={
-                        "ok": False,
-                        "error": "Không đủ hạn mức hằng tuần cho tạo ảnh AI. Vui lòng đợi đặt lại hoặc nâng cấp thêm.",
-                        "usage": usage,
-                    },
+                    content={"ok": False, "error": "Không đủ hạn mức hằng tuần cho tạo ảnh AI. Vui lòng đợi đặt lại hoặc nâng cấp thêm.", "usage": usage},
                 )
 
             data_url = None
-            res1 = await client.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/imagen-3.0-generate-002:predict?key={GEMINI_API_KEY}",
-                headers={"Content-Type": "application/json"},
-                json={
-                    "instances": [{"prompt": prompt}],
-                    "parameters": {"sampleCount": 1, "aspectRatio": ratio},
-                },
-            )
-            if res1.status_code == 200:
-                d1 = res1.json()
-                pred = (d1.get("predictions") or [{}])[0]
-                b64 = pred.get("bytesBase64Encoded")
-                mime = pred.get("mimeType") or "image/png"
-                if b64:
-                    data_url = f"data:{mime};base64,{b64}"
-
-            if not data_url:
+            # Primary: Cloudflare Workers AI FLUX.1-schnell (Free daily Neurons, no card)
+            if _cf_configured():
+                cf_url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/{CF_IMAGE_MODEL}"
+                cf_res = await client.post(
+                    cf_url,
+                    headers={"Authorization": f"Bearer {CF_API_TOKEN}", "Content-Type": "application/json"},
+                    json={"prompt": prompt, "num_steps": 4},
+                )
+                ctype = cf_res.headers.get("content-type", "")
+                if cf_res.status_code != 200:
+                    return JSONResponse(status_code=502, content={"ok": False, "error": f"Lỗi Cloudflare tạo ảnh ({cf_res.status_code}): {cf_res.text[:160]}"})
+                if "application/json" in ctype:
+                    d = cf_res.json()
+                    img_b64 = (d.get("result") or {}).get("image")
+                    if img_b64:
+                        data_url = f"data:image/jpeg;base64,{img_b64}"
+                else:
+                    mime = "image/png" if "png" in ctype else "image/jpeg"
+                    img_b64 = base64.b64encode(cf_res.content).decode("utf-8")
+                    data_url = f"data:{mime};base64,{img_b64}"
+            else:
+                # Fallback: Gemini API (if billing enabled)
                 res2 = await client.post(
                     f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-exp-image-generation:generateContent?key={GEMINI_API_KEY}",
                     headers={"Content-Type": "application/json"},
@@ -462,7 +483,7 @@ async def ai_image(req: AIImageRequest):
                 )
                 d2 = res2.json()
                 if res2.status_code != 200:
-                    msg = d2.get("error", {}).get("message", f"Lỗi tạo ảnh AI ({res1.status_code}).")
+                    msg = d2.get("error", {}).get("message", "Lỗi tạo ảnh AI.")
                     return JSONResponse(status_code=502, content={"ok": False, "error": msg})
                 parts = d2.get("candidates", [{}])[0].get("content", {}).get("parts", [])
                 for p in parts:
