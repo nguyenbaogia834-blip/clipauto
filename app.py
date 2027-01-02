@@ -457,7 +457,7 @@ async def ai_image(req: AIImageRequest):
                 cf_res = await client.post(
                     cf_url,
                     headers={"Authorization": f"Bearer {CF_API_TOKEN}", "Content-Type": "application/json"},
-                    json={"prompt": prompt, "num_steps": 4},
+                    json={"prompt": prompt, "steps": 4},
                 )
                 ctype = cf_res.headers.get("content-type", "")
                 if cf_res.status_code != 200:
